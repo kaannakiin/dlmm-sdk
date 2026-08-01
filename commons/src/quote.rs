@@ -597,19 +597,18 @@ pub fn quote_exact_in(
             .pop()
             .context("Pool out of liquidity")?;
 
-        let mut active_bin_array = bin_arrays
+        let active_bin_array = bin_arrays
             .get(&active_bin_array_index)
-            .cloned()
             .context("Active bin array not found")?;
 
-        shift_active_bin_if_empty_gap(&mut lb_pair, &active_bin_array, swap_for_y)?;
+        shift_active_bin_if_empty_gap(&mut lb_pair, active_bin_array, swap_for_y)?;
 
         loop {
             if !active_bin_array.is_bin_id_within_range(lb_pair.active_id)? || amount_left == 0 {
                 break;
             }
 
-            let active_bin = active_bin_array.get_bin_mut(lb_pair.active_id)?;
+            let active_bin = active_bin_array.get_bin(lb_pair.active_id)?;
 
             let max_out =
                 active_bin.get_max_amount_out_with_limit_orders(swap_for_y, support_limit_order);
