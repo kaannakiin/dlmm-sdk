@@ -180,14 +180,14 @@ pub async fn fetch_swap_state(
     banks_client: &mut BanksClient,
     lb_pair_pubkey: Pubkey,
     bin_array_pubkeys: &[Pubkey],
-) -> (LbPair, HashMap<Pubkey, BinArray>, Account, Account, Clock) {
+) -> (LbPair, HashMap<i32, BinArray>, Account, Account, Clock) {
     let lb_pair_state = fetch_lb_pair(banks_client, lb_pair_pubkey).await;
 
     let mut bin_arrays = HashMap::new();
     for &pubkey in bin_array_pubkeys {
         let account = fetch_account(banks_client, pubkey).await;
         let state: BinArray = bytemuck::pod_read_unaligned(&account.data[8..]);
-        bin_arrays.insert(pubkey, state);
+        bin_arrays.insert(state.index as i32, state);
     }
 
     let mint_x_account = fetch_account(banks_client, lb_pair_state.token_x_mint).await;

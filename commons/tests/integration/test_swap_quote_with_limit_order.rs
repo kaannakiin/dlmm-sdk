@@ -1,7 +1,6 @@
 use crate::*;
 use commons::dlmm::accounts::BinArray;
 use solana_sdk::signature::Keypair;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 const FIXTURE_FOLDER: &str = "9t3EyC9FweyL7PBWvKz3mrXg8B9fwFc9SK3QxM4ENqhd";
@@ -727,10 +726,9 @@ async fn run_swap_exact_out_active_bin_partition(kind: ActiveBinOutKind) {
     let swap_for_y = true;
 
     let active_idx = BinArray::bin_id_to_bin_array_index(lb_pair_state.active_id).unwrap();
-    let pubkey = derive_bin_array_pda(pair.lb_pair, active_idx.into()).0;
 
     let active_bin_array = bin_arrays
-        .get(&pubkey)
+        .get(&active_idx)
         .expect("active bin array not loaded");
     let active_bin = active_bin_array.get_bin(lb_pair_state.active_id).unwrap();
 

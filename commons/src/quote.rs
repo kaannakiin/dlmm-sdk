@@ -433,11 +433,11 @@ fn shift_active_bin_if_empty_gap(
 
 #[allow(clippy::too_many_arguments)]
 pub fn quote_exact_out(
-    lb_pair_pubkey: Pubkey,
+    _lb_pair_pubkey: Pubkey,
     lb_pair: &LbPair,
     mut amount_out: u64,
     swap_for_y: bool,
-    bin_arrays: &HashMap<Pubkey, BinArray>,
+    bin_arrays: &HashMap<i32, BinArray>,
     bitmap_extension: Option<&BinArrayBitmapExtension>,
     clock: &Clock,
     mint_x_account: &Account,
@@ -468,19 +468,23 @@ pub fn quote_exact_out(
     amount_out =
         calculate_transfer_fee_included_amount(out_mint_account, amount_out, epoch)?.amount;
 
+    let mut active_bin_array_idx: Vec<i32> = Vec::with_capacity(1);
+
     while amount_out > 0 {
-        let active_bin_array_pubkey = get_bin_array_pubkeys_for_swap(
-            lb_pair_pubkey,
+        active_bin_array_idx.clear();
+        next_bin_array_indexes_for_swap(
             &lb_pair,
             bitmap_extension,
             swap_for_y,
             1,
-        )?
-        .pop()
-        .context("Pool out of liquidity")?;
+            &mut active_bin_array_idx,
+        )?;
+        let active_bin_array_index = active_bin_array_idx
+            .pop()
+            .context("Pool out of liquidity")?;
 
         let mut active_bin_array = bin_arrays
-            .get(&active_bin_array_pubkey)
+            .get(&active_bin_array_index)
             .cloned()
             .context("Active bin array not found")?;
 
@@ -541,11 +545,11 @@ pub fn quote_exact_out(
 
 #[allow(clippy::too_many_arguments)]
 pub fn quote_exact_in(
-    lb_pair_pubkey: Pubkey,
+    _lb_pair_pubkey: Pubkey,
     lb_pair: &LbPair,
     amount_in: u64,
     swap_for_y: bool,
-    bin_arrays: &HashMap<Pubkey, BinArray>,
+    bin_arrays: &HashMap<i32, BinArray>,
     bitmap_extension: Option<&BinArrayBitmapExtension>,
     clock: &Clock,
     mint_x_account: &Account,
@@ -578,19 +582,23 @@ pub fn quote_exact_in(
 
     let mut amount_left = transfer_fee_excluded_amount_in;
 
+    let mut active_bin_array_idx: Vec<i32> = Vec::with_capacity(1);
+
     while amount_left > 0 {
-        let active_bin_array_pubkey = get_bin_array_pubkeys_for_swap(
-            lb_pair_pubkey,
+        active_bin_array_idx.clear();
+        next_bin_array_indexes_for_swap(
             &lb_pair,
             bitmap_extension,
             swap_for_y,
             1,
-        )?
-        .pop()
-        .context("Pool out of liquidity")?;
+            &mut active_bin_array_idx,
+        )?;
+        let active_bin_array_index = active_bin_array_idx
+            .pop()
+            .context("Pool out of liquidity")?;
 
         let mut active_bin_array = bin_arrays
-            .get(&active_bin_array_pubkey)
+            .get(&active_bin_array_index)
             .cloned()
             .context("Active bin array not found")?;
 
@@ -798,12 +806,9 @@ mod tests {
 
         let bin_arrays = accounts
             .into_iter()
-            .zip(bin_array_pubkeys.into_iter())
-            .map(|(account, key)| {
-                (
-                    key,
-                    bytemuck::pod_read_unaligned(&account.unwrap().data[8..]),
-                )
+            .map(|account| {
+                let bin_array: BinArray = bytemuck::pod_read_unaligned(&account.unwrap().data[8..]);
+                (bin_array.index as i32, bin_array)
             })
             .collect::<HashMap<_, _>>();
 
@@ -935,12 +940,9 @@ mod tests {
 
         let bin_arrays = accounts
             .into_iter()
-            .zip(bin_array_pubkeys.into_iter())
-            .map(|(account, key)| {
-                (
-                    key,
-                    bytemuck::pod_read_unaligned(&account.unwrap().data[8..]),
-                )
+            .map(|account| {
+                let bin_array: BinArray = bytemuck::pod_read_unaligned(&account.unwrap().data[8..]);
+                (bin_array.index as i32, bin_array)
             })
             .collect::<HashMap<_, _>>();
 
@@ -1069,7 +1071,7 @@ mod tests {
         for bin_array_pubkey in bin_array_pubkeys {
             let bin_array_account = svm.get_account(&bin_array_pubkey).unwrap();
             let bin_array: BinArray = bytemuck::pod_read_unaligned(&bin_array_account.data[8..]);
-            bin_arrays.insert(bin_array_pubkey, bin_array);
+            bin_arrays.insert(bin_array.index as i32, bin_array);
         }
 
         let in_base_amount = 5_000_000_000;

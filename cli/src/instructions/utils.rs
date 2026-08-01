@@ -154,7 +154,7 @@ pub struct SwapQuoteAccounts {
     pub clock: Clock,
     pub mint_x_account: Account,
     pub mint_y_account: Account,
-    pub bin_arrays: HashMap<Pubkey, BinArray>,
+    pub bin_arrays: HashMap<i32, BinArray>,
     pub bin_array_keys: Vec<Pubkey>,
 }
 
@@ -219,8 +219,8 @@ pub async fn fetch_quote_required_accounts(
         .collect::<Vec<_>>();
 
     let bin_arrays = valid_bin_array_accounts
-        .clone()
-        .into_iter()
+        .iter()
+        .map(|(_, bin_array)| (bin_array.index as i32, *bin_array))
         .collect::<HashMap<_, _>>();
 
     let bin_array_keys = valid_bin_array_accounts
