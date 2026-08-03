@@ -664,6 +664,218 @@ pub fn quote_exact_in(
     })
 }
 
+/// Post-swap state produced by [`quote_exact_in_with_post_state`].
+#[derive(Debug)]
+pub struct SwapExactInQuoteWithPostState {
+    pub quote: SwapExactInQuote,
+    /// The lb_pair after the walk: active id, volatility state, reference timestamps
+    /// and the protocol fee accumulator all reflect the swap having executed.
+    pub post_lb_pair: LbPair,
+    /// Every bin array the walk visited, keyed by index, with per-bin reserves updated
+    /// exactly like `Bin::swap` updates them: the bin gains the fee-excluded input and
+    /// loses the fee-included output. Arrays crossed via an empty-liquidity gap are
+    /// included untouched so callers can overlay the full visited window.
+    pub touched_bin_arrays: Vec<(i32, BinArray)>,
+}
+
+/// `quote_exact_in`, but the local copies the walk already mutates are returned instead
+/// of being discarded. Outputs match `quote_exact_in` exactly. A visited bin holding
+/// limit-order liquidity on the fill side fails the quote: those fills move order-side
+/// bin fields this function does not model.
+#[allow(clippy::too_many_arguments)]
+pub fn quote_exact_in_with_post_state(
+    _lb_pair_pubkey: Pubkey,
+    lb_pair: &LbPair,
+    amount_in: u64,
+    swap_for_y: bool,
+    bin_arrays: &HashMap<i32, BinArray>,
+    bitmap_extension: Option<&BinArrayBitmapExtension>,
+    clock: &Clock,
+    mint_x_account: &Account,
+    mint_y_account: &Account,
+) -> Result<SwapExactInQuoteWithPostState> {
+    let current_timestamp = clock.unix_timestamp as u64;
+    let current_slot = clock.slot;
+    let epoch = clock.epoch;
+
+    validate_swap_activation(lb_pair, current_timestamp, current_slot)?;
+
+    let mut lb_pair = *lb_pair;
+    lb_pair.update_references(current_timestamp as i64)?;
+    lb_pair.v_parameters.last_update_timestamp = current_timestamp as i64;
+
+    let support_limit_order = lb_pair.is_support_limit_order();
+    let fee_on_input = lb_pair.fee_on_input(swap_for_y);
+
+    let mut total_amount_out: u64 = 0;
+    let mut total_fee: u64 = 0;
+    let mut total_protocol_fee: u64 = 0;
+
+    let (in_mint_account, out_mint_account) = if swap_for_y {
+        (mint_x_account, mint_y_account)
+    } else {
+        (mint_y_account, mint_x_account)
+    };
+
+    let transfer_fee_excluded_amount_in =
+        calculate_transfer_fee_excluded_amount(in_mint_account, amount_in, epoch)?.amount;
+
+    let mut amount_left = transfer_fee_excluded_amount_in;
+
+    let mut active_bin_array_idx: Vec<i32> = Vec::with_capacity(1);
+    let mut touched_bin_arrays: Vec<(i32, BinArray)> = Vec::new();
+
+    while amount_left > 0 {
+        active_bin_array_idx.clear();
+        next_bin_array_indexes_for_swap(
+            &lb_pair,
+            bitmap_extension,
+            swap_for_y,
+            1,
+            &mut active_bin_array_idx,
+        )?;
+        let active_bin_array_index = active_bin_array_idx
+            .pop()
+            .context("Pool out of liquidity")?;
+
+        let mut active_bin_array = bin_arrays
+            .get(&active_bin_array_index)
+            .cloned()
+            .context("Active bin array not found")?;
+
+        shift_active_bin_if_empty_gap(&mut lb_pair, &active_bin_array, swap_for_y)?;
+
+        loop {
+            if !active_bin_array.is_bin_id_within_range(lb_pair.active_id)? || amount_left == 0 {
+                break;
+            }
+
+            let active_bin = active_bin_array.get_bin_mut(lb_pair.active_id)?;
+            let _price = active_bin.get_or_store_bin_price(lb_pair.active_id, lb_pair.bin_step)?;
+
+            if support_limit_order {
+                let (open_order_amount, processed_order_remaining) =
+                    active_bin.get_limit_order_amounts_by_direction(swap_for_y);
+                ensure!(
+                    open_order_amount == 0 && processed_order_remaining == 0,
+                    "Bin holds limit orders; post-state does not model their fills"
+                );
+            }
+
+            let max_out =
+                active_bin.get_max_amount_out_with_limit_orders(swap_for_y, support_limit_order);
+
+            if max_out > 0 {
+                lb_pair.update_volatility_accumulator()?;
+
+                let result = swap_exact_in_quote_at_bin(
+                    active_bin,
+                    &lb_pair,
+                    amount_left,
+                    swap_for_y,
+                    support_limit_order,
+                    fee_on_input,
+                )?;
+
+                if result.amount_in > 0 {
+                    amount_left = amount_left
+                        .checked_sub(result.amount_in)
+                        .context("MathOverflow")?;
+                    total_amount_out = total_amount_out
+                        .checked_add(result.amount_out)
+                        .context("MathOverflow")?;
+                    total_fee = total_fee.checked_add(result.fee).context("MathOverflow")?;
+                    total_protocol_fee = total_protocol_fee
+                        .checked_add(result.protocol_fee)
+                        .context("MathOverflow")?;
+
+                    // Mirror Bin::swap: the bin absorbs the fee-excluded input and
+                    // releases the fee-included output; the whole trading fee stays
+                    // out of MM reserves (LP share accrues per-token, protocol share
+                    // accrues on the lb_pair).
+                    let amount_into_bin = if fee_on_input {
+                        result
+                            .amount_in
+                            .checked_sub(result.fee)
+                            .context("MathOverflow")?
+                    } else {
+                        result.amount_in
+                    };
+                    let amount_out_of_bin = if fee_on_input {
+                        result.amount_out
+                    } else {
+                        result
+                            .amount_out
+                            .checked_add(result.fee)
+                            .context("MathOverflow")?
+                    };
+
+                    if swap_for_y {
+                        active_bin.amount_x = active_bin
+                            .amount_x
+                            .checked_add(amount_into_bin)
+                            .context("MathOverflow")?;
+                        active_bin.amount_y = active_bin
+                            .amount_y
+                            .checked_sub(amount_out_of_bin)
+                            .context("MathOverflow")?;
+                    } else {
+                        active_bin.amount_y = active_bin
+                            .amount_y
+                            .checked_add(amount_into_bin)
+                            .context("MathOverflow")?;
+                        active_bin.amount_x = active_bin
+                            .amount_x
+                            .checked_sub(amount_out_of_bin)
+                            .context("MathOverflow")?;
+                    }
+                }
+            }
+
+            if amount_left > 0 {
+                lb_pair.advance_active_bin(swap_for_y)?;
+            }
+        }
+
+        touched_bin_arrays.push((active_bin_array_index, active_bin_array));
+    }
+
+    if total_protocol_fee > 0 {
+        let fee_is_x = if fee_on_input { swap_for_y } else { !swap_for_y };
+        if fee_is_x {
+            lb_pair.protocol_fee.amount_x = lb_pair
+                .protocol_fee
+                .amount_x
+                .checked_add(total_protocol_fee)
+                .context("MathOverflow")?;
+        } else {
+            lb_pair.protocol_fee.amount_y = lb_pair
+                .protocol_fee
+                .amount_y
+                .checked_add(total_protocol_fee)
+                .context("MathOverflow")?;
+        }
+    }
+
+    lb_pair.last_updated_at = current_timestamp as i64;
+
+    let transfer_fee_excluded_amount_out =
+        calculate_transfer_fee_excluded_amount(out_mint_account, total_amount_out, epoch)?.amount;
+
+    Ok(SwapExactInQuoteWithPostState {
+        quote: SwapExactInQuote {
+            amount_out: transfer_fee_excluded_amount_out,
+            fee: total_fee,
+            protocol_fee: total_protocol_fee,
+            terminal_active_id: lb_pair.active_id,
+            terminal_fee_rate: lb_pair.get_total_fee()?,
+            terminal_volatility_accumulator: lb_pair.v_parameters.volatility_accumulator,
+        },
+        post_lb_pair: lb_pair,
+        touched_bin_arrays,
+    })
+}
+
 pub fn next_bin_array_indexes_for_swap(
     lb_pair: &LbPair,
     bitmap_extension: Option<&BinArrayBitmapExtension>,
