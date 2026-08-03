@@ -9,6 +9,12 @@ pub struct SwapExactInQuote {
     pub amount_out: u64,
     pub fee: u64,
     pub protocol_fee: u64,
+    /// Active bin id after the walk, i.e. the bin that absorbed the last unit
+    pub terminal_active_id: i32,
+    /// Total fee rate in that bin, base plus variable, after the final accumulator update
+    pub terminal_fee_rate: u128,
+    /// Volatility accumulator after the final update
+    pub terminal_volatility_accumulator: u32,
 }
 
 #[derive(Debug)]
@@ -652,6 +658,9 @@ pub fn quote_exact_in(
         amount_out: transfer_fee_excluded_amount_out,
         fee: total_fee,
         protocol_fee: total_protocol_fee,
+        terminal_active_id: lb_pair.active_id,
+        terminal_fee_rate: lb_pair.get_total_fee()?,
+        terminal_volatility_accumulator: lb_pair.v_parameters.volatility_accumulator,
     })
 }
 
