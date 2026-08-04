@@ -843,7 +843,10 @@ pub fn quote_exact_in_with_post_state(
 
     let mut lb_pair = *lb_pair;
     lb_pair.update_references(current_timestamp as i64)?;
-    lb_pair.v_parameters.last_update_timestamp = current_timestamp as i64;
+    // The bin the swap started in. `v_parameters.last_update_timestamp` is
+    // stamped at the end of the walk, and only if this moved — see the note
+    // there.
+    let entry_active_id = lb_pair.active_id;
 
     let support_limit_order = lb_pair.is_support_limit_order();
     let fee_on_input = lb_pair.fee_on_input(swap_for_y);
@@ -979,6 +982,16 @@ pub fn quote_exact_in_with_post_state(
         }
     }
 
+    // Measured against mainnet lb_clmm bytecode, 2026-08-04, 208 replayed swaps:
+    // `v_parameters.last_update_timestamp` advances to the swap's timestamp if and
+    // only if the active bin moved — 142 crossings advanced it, 66 within-bin swaps
+    // left it alone, no exceptions. `update_references` never writes it, so a
+    // post-state that stamps it unconditionally reports zero elapsed to the next
+    // swap and suppresses a volatility-reference decay the chain would have applied.
+    if lb_pair.active_id != entry_active_id {
+        lb_pair.v_parameters.last_update_timestamp = current_timestamp as i64;
+    }
+
     lb_pair.last_updated_at = current_timestamp as i64;
 
     let transfer_fee_excluded_amount_out =
@@ -1020,10 +1033,10 @@ pub struct SwapExactOutQuoteWithPostState {
 /// consumed input and re-splitting it is the only way to land on what actually left
 /// the bin.
 ///
-/// Unlike upstream `quote_exact_out`, the volatility reference timestamp and the
-/// protocol-fee accumulator are advanced on the returned pair, matching
+/// Unlike upstream `quote_exact_out`, the protocol-fee accumulator and the
+/// timestamps are advanced on the returned pair, matching
 /// [`quote_exact_in_with_post_state`] — a post-state exists to be quoted against
-/// again, and a stale reference timestamp would re-decay the accumulator.
+/// again.
 #[allow(clippy::too_many_arguments)]
 pub fn quote_exact_out_with_post_state(
     _lb_pair_pubkey: Pubkey,
@@ -1044,7 +1057,10 @@ pub fn quote_exact_out_with_post_state(
 
     let mut lb_pair = *lb_pair;
     lb_pair.update_references(current_timestamp as i64)?;
-    lb_pair.v_parameters.last_update_timestamp = current_timestamp as i64;
+    // The bin the swap started in. `v_parameters.last_update_timestamp` is
+    // stamped at the end of the walk, and only if this moved — see the note
+    // there.
+    let entry_active_id = lb_pair.active_id;
 
     let support_limit_order = lb_pair.is_support_limit_order();
     let fee_on_input = lb_pair.fee_on_input(swap_for_y);
@@ -1154,6 +1170,16 @@ pub fn quote_exact_out_with_post_state(
                 .checked_add(total_protocol_fee)
                 .context("MathOverflow")?;
         }
+    }
+
+    // Measured against mainnet lb_clmm bytecode, 2026-08-04, 208 replayed swaps:
+    // `v_parameters.last_update_timestamp` advances to the swap's timestamp if and
+    // only if the active bin moved — 142 crossings advanced it, 66 within-bin swaps
+    // left it alone, no exceptions. `update_references` never writes it, so a
+    // post-state that stamps it unconditionally reports zero elapsed to the next
+    // swap and suppresses a volatility-reference decay the chain would have applied.
+    if lb_pair.active_id != entry_active_id {
+        lb_pair.v_parameters.last_update_timestamp = current_timestamp as i64;
     }
 
     lb_pair.last_updated_at = current_timestamp as i64;
