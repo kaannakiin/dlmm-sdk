@@ -664,6 +664,139 @@ pub fn quote_exact_in(
     })
 }
 
+/// How one bin's fill divided across its liquidity layers.
+///
+/// `swap_exact_in_quote_at_bin` returns only the totals, which is all a quote
+/// needs. A post-state has to know which layer paid, because the layers live in
+/// different fields: market-making output leaves `amount_x`/`amount_y`, while
+/// limit-order output leaves `processed_order_remaining_amount` and
+/// `open_order_amount`, and the input that filled an order belongs to the order's
+/// placer rather than to the bin's market-making reserves.
+struct BinFillBySource {
+    mm_amount_in: u64,
+    mm_amount_out: u64,
+    processed_order_amount_out: u64,
+    open_order_amount_out: u64,
+}
+
+/// Re-run a bin's layered fill, recording each layer separately.
+///
+/// Calls the same `calculate_exact_in_fill_amount` in the same order as
+/// `get_exact_in_fill_amount_result` — market making, then processed orders, then
+/// open orders — rather than re-deriving any of it: a second rounding rule for the
+/// same fill is exactly the bug this is meant to avoid. `excluded_fee_amount_in`
+/// is the fee-excluded input the bin actually consumed, so the layers land where
+/// the quote put them.
+fn split_bin_fill_by_source(
+    bin: &Bin,
+    excluded_fee_amount_in: u64,
+    swap_for_y: bool,
+    support_limit_order: bool,
+) -> Result<BinFillBySource> {
+    let mm_amount = if swap_for_y {
+        bin.amount_y
+    } else {
+        bin.amount_x
+    };
+    let mm_fill =
+        calculate_exact_in_fill_amount(bin, excluded_fee_amount_in, mm_amount, swap_for_y)?;
+
+    let mut fill = BinFillBySource {
+        mm_amount_in: mm_fill.amount_in,
+        mm_amount_out: mm_fill.out_amount,
+        processed_order_amount_out: 0,
+        open_order_amount_out: 0,
+    };
+
+    if !support_limit_order || mm_fill.amount_left == 0 {
+        return Ok(fill);
+    }
+
+    let (open_order_amount, processed_order_remaining) =
+        bin.get_limit_order_amounts_by_direction(swap_for_y);
+
+    let processed_fill = calculate_exact_in_fill_amount(
+        bin,
+        mm_fill.amount_left,
+        processed_order_remaining,
+        swap_for_y,
+    )?;
+    fill.processed_order_amount_out = processed_fill.out_amount;
+
+    if processed_fill.amount_left > 0 {
+        let open_fill = calculate_exact_in_fill_amount(
+            bin,
+            processed_fill.amount_left,
+            open_order_amount,
+            swap_for_y,
+        )?;
+        fill.open_order_amount_out = open_fill.out_amount;
+    }
+
+    Ok(fill)
+}
+
+/// Apply one bin's fill to the bin, layer by layer.
+///
+/// Market-making flow moves reserves. Limit-order flow does not: the output comes
+/// off the order books, and the matching input is owed to the order placers, which
+/// the swap path tracks in the fulfilled/fee fields rather than in `amount_x` and
+/// `amount_y`. Crediting the whole input to the reserves — which is what a
+/// layer-blind post-state does — would make the next quote out of this bin price
+/// liquidity that is not there.
+fn apply_bin_fill(
+    bin: &mut Bin,
+    fill: &BinFillBySource,
+    swap_for_y: bool,
+) -> Result<()> {
+    if swap_for_y {
+        bin.amount_x = bin
+            .amount_x
+            .checked_add(fill.mm_amount_in)
+            .context("MathOverflow")?;
+        bin.amount_y = bin
+            .amount_y
+            .checked_sub(fill.mm_amount_out)
+            .context("MathOverflow")?;
+    } else {
+        bin.amount_y = bin
+            .amount_y
+            .checked_add(fill.mm_amount_in)
+            .context("MathOverflow")?;
+        bin.amount_x = bin
+            .amount_x
+            .checked_sub(fill.mm_amount_out)
+            .context("MathOverflow")?;
+    }
+
+    bin.processed_order_remaining_amount = bin
+        .processed_order_remaining_amount
+        .checked_sub(fill.processed_order_amount_out)
+        .context("MathOverflow")?;
+    bin.open_order_amount = bin
+        .open_order_amount
+        .checked_sub(fill.open_order_amount_out)
+        .context("MathOverflow")?;
+
+    Ok(())
+}
+
+/// The fee-excluded input a bin consumed, recovered from its quote result.
+///
+/// With the fee on the input, `amount_in` carries it; with the fee on the output
+/// it does not. Both cases are exactly what `swap_exact_in_quote_at_bin` fed into
+/// the layered fill, so this is the input to replay the split with.
+fn excluded_fee_amount_in_of(result: &BinQuoteResult, fee_on_input: bool) -> Result<u64> {
+    if fee_on_input {
+        result
+            .amount_in
+            .checked_sub(result.fee)
+            .context("MathOverflow")
+    } else {
+        Ok(result.amount_in)
+    }
+}
+
 /// Post-swap state produced by [`quote_exact_in_with_post_state`].
 #[derive(Debug)]
 pub struct SwapExactInQuoteWithPostState {
@@ -671,17 +804,25 @@ pub struct SwapExactInQuoteWithPostState {
     /// The lb_pair after the walk: active id, volatility state, reference timestamps
     /// and the protocol fee accumulator all reflect the swap having executed.
     pub post_lb_pair: LbPair,
-    /// Every bin array the walk visited, keyed by index, with per-bin reserves updated
-    /// exactly like `Bin::swap` updates them: the bin gains the fee-excluded input and
-    /// loses the fee-included output. Arrays crossed via an empty-liquidity gap are
-    /// included untouched so callers can overlay the full visited window.
+    /// Every bin array the walk visited, keyed by index, with per-bin state updated
+    /// exactly like `Bin::swap` updates it: the market-making layer gains the
+    /// fee-excluded input and loses the fee-included output, and any limit-order
+    /// layer that filled has its open/processed amounts drawn down. Arrays crossed
+    /// via an empty-liquidity gap are included untouched so callers can overlay the
+    /// full visited window.
+    ///
+    /// Only the fields a subsequent quote reads are moved. The order placers'
+    /// claim accounting — `fulfilled_order_amount_x`/`_y`, the per-side limit-order
+    /// fee counters, `order_age` — is left alone, exactly as the fee-growth and
+    /// liquidity-supply fields already are: this is a quote post-state, not a
+    /// settlement.
     pub touched_bin_arrays: Vec<(i32, BinArray)>,
 }
 
 /// `quote_exact_in`, but the local copies the walk already mutates are returned instead
-/// of being discarded. Outputs match `quote_exact_in` exactly. A visited bin holding
-/// limit-order liquidity on the fill side fails the quote: those fills move order-side
-/// bin fields this function does not model.
+/// of being discarded. Outputs match `quote_exact_in` exactly, limit-order bins
+/// included: the fill is replayed layer by layer so order liquidity comes off the
+/// order books instead of the market-making reserves.
 #[allow(clippy::too_many_arguments)]
 pub fn quote_exact_in_with_post_state(
     _lb_pair_pubkey: Pubkey,
@@ -753,15 +894,6 @@ pub fn quote_exact_in_with_post_state(
             let active_bin = active_bin_array.get_bin_mut(lb_pair.active_id)?;
             let _price = active_bin.get_or_store_bin_price(lb_pair.active_id, lb_pair.bin_step)?;
 
-            if support_limit_order {
-                let (open_order_amount, processed_order_remaining) =
-                    active_bin.get_limit_order_amounts_by_direction(swap_for_y);
-                ensure!(
-                    open_order_amount == 0 && processed_order_remaining == 0,
-                    "Bin holds limit orders; post-state does not model their fills"
-                );
-            }
-
             let max_out =
                 active_bin.get_max_amount_out_with_limit_orders(swap_for_y, support_limit_order);
 
@@ -792,15 +924,9 @@ pub fn quote_exact_in_with_post_state(
                     // Mirror Bin::swap: the bin absorbs the fee-excluded input and
                     // releases the fee-included output; the whole trading fee stays
                     // out of MM reserves (LP share accrues per-token, protocol share
-                    // accrues on the lb_pair).
-                    let amount_into_bin = if fee_on_input {
-                        result
-                            .amount_in
-                            .checked_sub(result.fee)
-                            .context("MathOverflow")?
-                    } else {
-                        result.amount_in
-                    };
+                    // accrues on the lb_pair). Split both by liquidity layer first —
+                    // limit-order flow never touches the reserves.
+                    let amount_into_bin = excluded_fee_amount_in_of(&result, fee_on_input)?;
                     let amount_out_of_bin = if fee_on_input {
                         result.amount_out
                     } else {
@@ -810,25 +936,21 @@ pub fn quote_exact_in_with_post_state(
                             .context("MathOverflow")?
                     };
 
-                    if swap_for_y {
-                        active_bin.amount_x = active_bin
-                            .amount_x
-                            .checked_add(amount_into_bin)
-                            .context("MathOverflow")?;
-                        active_bin.amount_y = active_bin
-                            .amount_y
-                            .checked_sub(amount_out_of_bin)
-                            .context("MathOverflow")?;
-                    } else {
-                        active_bin.amount_y = active_bin
-                            .amount_y
-                            .checked_add(amount_into_bin)
-                            .context("MathOverflow")?;
-                        active_bin.amount_x = active_bin
-                            .amount_x
-                            .checked_sub(amount_out_of_bin)
-                            .context("MathOverflow")?;
-                    }
+                    let fill = split_bin_fill_by_source(
+                        active_bin,
+                        amount_into_bin,
+                        swap_for_y,
+                        support_limit_order,
+                    )?;
+                    ensure!(
+                        fill.mm_amount_out
+                            .checked_add(fill.processed_order_amount_out)
+                            .and_then(|s| s.checked_add(fill.open_order_amount_out))
+                            == Some(amount_out_of_bin),
+                        "post-state fill split disagrees with the quote it mirrors"
+                    );
+
+                    apply_bin_fill(active_bin, &fill, swap_for_y)?;
                 }
             }
 
@@ -870,6 +992,180 @@ pub fn quote_exact_in_with_post_state(
             terminal_active_id: lb_pair.active_id,
             terminal_fee_rate: lb_pair.get_total_fee()?,
             terminal_volatility_accumulator: lb_pair.v_parameters.volatility_accumulator,
+        },
+        post_lb_pair: lb_pair,
+        touched_bin_arrays,
+    })
+}
+
+/// Post-swap state produced by [`quote_exact_out_with_post_state`].
+#[derive(Debug)]
+pub struct SwapExactOutQuoteWithPostState {
+    pub quote: SwapExactOutQuote,
+    /// The lb_pair after the walk, on the same terms as the exact-in variant.
+    pub post_lb_pair: LbPair,
+    /// Every bin array the walk visited, updated on the same terms as the exact-in
+    /// variant: market-making reserves and limit-order books move, claim accounting
+    /// does not.
+    pub touched_bin_arrays: Vec<(i32, BinArray)>,
+}
+
+/// `quote_exact_out`, but the local copies the walk already mutates are returned
+/// instead of being discarded. Outputs match `quote_exact_out` exactly.
+///
+/// The bin update replays the *inner* exact-in fill, not the requested output:
+/// `swap_exact_out_quote_at_bin` solves for an input, runs the exact-in quote on it,
+/// and then overwrites `amount_out` with the requested figure, sending the rounding
+/// delta to the protocol. The bin gave up the pre-overwrite amount, so recovering the
+/// consumed input and re-splitting it is the only way to land on what actually left
+/// the bin.
+///
+/// Unlike upstream `quote_exact_out`, the volatility reference timestamp and the
+/// protocol-fee accumulator are advanced on the returned pair, matching
+/// [`quote_exact_in_with_post_state`] — a post-state exists to be quoted against
+/// again, and a stale reference timestamp would re-decay the accumulator.
+#[allow(clippy::too_many_arguments)]
+pub fn quote_exact_out_with_post_state(
+    _lb_pair_pubkey: Pubkey,
+    lb_pair: &LbPair,
+    mut amount_out: u64,
+    swap_for_y: bool,
+    bin_arrays: &HashMap<i32, BinArray>,
+    bitmap_extension: Option<&BinArrayBitmapExtension>,
+    clock: &Clock,
+    mint_x_account: &Account,
+    mint_y_account: &Account,
+) -> Result<SwapExactOutQuoteWithPostState> {
+    let current_timestamp = clock.unix_timestamp as u64;
+    let current_slot = clock.slot;
+    let epoch = clock.epoch;
+
+    validate_swap_activation(lb_pair, current_timestamp, current_slot)?;
+
+    let mut lb_pair = *lb_pair;
+    lb_pair.update_references(current_timestamp as i64)?;
+    lb_pair.v_parameters.last_update_timestamp = current_timestamp as i64;
+
+    let support_limit_order = lb_pair.is_support_limit_order();
+    let fee_on_input = lb_pair.fee_on_input(swap_for_y);
+
+    let mut total_amount_in: u64 = 0;
+    let mut total_fee: u64 = 0;
+    let mut total_protocol_fee: u64 = 0;
+
+    let (in_mint_account, out_mint_account) = if swap_for_y {
+        (mint_x_account, mint_y_account)
+    } else {
+        (mint_y_account, mint_x_account)
+    };
+
+    amount_out =
+        calculate_transfer_fee_included_amount(out_mint_account, amount_out, epoch)?.amount;
+
+    let mut active_bin_array_idx: Vec<i32> = Vec::with_capacity(1);
+    let mut touched_bin_arrays: Vec<(i32, BinArray)> = Vec::new();
+
+    while amount_out > 0 {
+        active_bin_array_idx.clear();
+        next_bin_array_indexes_for_swap(
+            &lb_pair,
+            bitmap_extension,
+            swap_for_y,
+            1,
+            &mut active_bin_array_idx,
+        )?;
+        let active_bin_array_index = active_bin_array_idx
+            .pop()
+            .context("Pool out of liquidity")?;
+
+        let mut active_bin_array = bin_arrays
+            .get(&active_bin_array_index)
+            .cloned()
+            .context("Active bin array not found")?;
+
+        shift_active_bin_if_empty_gap(&mut lb_pair, &active_bin_array, swap_for_y)?;
+
+        loop {
+            if !active_bin_array.is_bin_id_within_range(lb_pair.active_id)? || amount_out == 0 {
+                break;
+            }
+
+            let active_bin = active_bin_array.get_bin_mut(lb_pair.active_id)?;
+            let _price = active_bin.get_or_store_bin_price(lb_pair.active_id, lb_pair.bin_step)?;
+
+            let max_out =
+                active_bin.get_max_amount_out_with_limit_orders(swap_for_y, support_limit_order);
+
+            if max_out > 0 {
+                lb_pair.update_volatility_accumulator()?;
+
+                let result = swap_exact_out_quote_at_bin(
+                    active_bin,
+                    &lb_pair,
+                    amount_out,
+                    swap_for_y,
+                    support_limit_order,
+                    fee_on_input,
+                )?;
+
+                if result.amount_out > 0 {
+                    amount_out = amount_out
+                        .checked_sub(result.amount_out)
+                        .context("MathOverflow")?;
+                    total_amount_in = total_amount_in
+                        .checked_add(result.amount_in)
+                        .context("MathOverflow")?;
+                    total_fee = total_fee.checked_add(result.fee).context("MathOverflow")?;
+                    total_protocol_fee = total_protocol_fee
+                        .checked_add(result.protocol_fee)
+                        .context("MathOverflow")?;
+
+                    let amount_into_bin = excluded_fee_amount_in_of(&result, fee_on_input)?;
+                    let fill = split_bin_fill_by_source(
+                        active_bin,
+                        amount_into_bin,
+                        swap_for_y,
+                        support_limit_order,
+                    )?;
+                    apply_bin_fill(active_bin, &fill, swap_for_y)?;
+                }
+            }
+
+            if amount_out > 0 {
+                lb_pair.advance_active_bin(swap_for_y)?;
+            }
+        }
+
+        touched_bin_arrays.push((active_bin_array_index, active_bin_array));
+    }
+
+    if total_protocol_fee > 0 {
+        let fee_is_x = if fee_on_input { swap_for_y } else { !swap_for_y };
+        if fee_is_x {
+            lb_pair.protocol_fee.amount_x = lb_pair
+                .protocol_fee
+                .amount_x
+                .checked_add(total_protocol_fee)
+                .context("MathOverflow")?;
+        } else {
+            lb_pair.protocol_fee.amount_y = lb_pair
+                .protocol_fee
+                .amount_y
+                .checked_add(total_protocol_fee)
+                .context("MathOverflow")?;
+        }
+    }
+
+    lb_pair.last_updated_at = current_timestamp as i64;
+
+    total_amount_in =
+        calculate_transfer_fee_included_amount(in_mint_account, total_amount_in, epoch)?.amount;
+
+    Ok(SwapExactOutQuoteWithPostState {
+        quote: SwapExactOutQuote {
+            amount_in: total_amount_in,
+            fee: total_fee,
+            protocol_fee: total_protocol_fee,
         },
         post_lb_pair: lb_pair,
         touched_bin_arrays,
