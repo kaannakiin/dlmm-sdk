@@ -1,8 +1,7 @@
 use crate::*;
 use anchor_client::solana_sdk::pubkey::Pubkey;
 use core::result::Result::Ok;
-use solana_sdk::{account::Account, clock::Clock};
-use std::collections::HashMap;
+use solana_sdk::clock::Clock;
 
 #[derive(Debug)]
 pub struct SwapExactInQuote {
@@ -443,15 +442,14 @@ pub fn quote_exact_out(
     lb_pair: &LbPair,
     mut amount_out: u64,
     swap_for_y: bool,
-    bin_arrays: &HashMap<i32, BinArray>,
+    bin_arrays: &impl BinArraySource,
     bitmap_extension: Option<&BinArrayBitmapExtension>,
     clock: &Clock,
-    mint_x_account: &Account,
-    mint_y_account: &Account,
+    mint_x_fee: Option<TransferFee>,
+    mint_y_fee: Option<TransferFee>,
 ) -> Result<SwapExactOutQuote> {
     let current_timestamp = clock.unix_timestamp as u64;
     let current_slot = clock.slot;
-    let epoch = clock.epoch;
 
     validate_swap_activation(lb_pair, current_timestamp, current_slot)?;
 
@@ -465,14 +463,14 @@ pub fn quote_exact_out(
     let mut total_fee: u64 = 0;
     let mut total_protocol_fee: u64 = 0;
 
-    let (in_mint_account, out_mint_account) = if swap_for_y {
-        (mint_x_account, mint_y_account)
+    let (in_mint_fee, out_mint_fee) = if swap_for_y {
+        (mint_x_fee, mint_y_fee)
     } else {
-        (mint_y_account, mint_x_account)
+        (mint_y_fee, mint_x_fee)
     };
 
     amount_out =
-        calculate_transfer_fee_included_amount(out_mint_account, amount_out, epoch)?.amount;
+        epoch_transfer_fee_included_amount(out_mint_fee, amount_out)?.amount;
 
     let mut active_bin_array_idx: Vec<i32> = Vec::with_capacity(1);
 
@@ -490,8 +488,8 @@ pub fn quote_exact_out(
             .context("Pool out of liquidity")?;
 
         let mut active_bin_array = bin_arrays
-            .get(&active_bin_array_index)
-            .cloned()
+            .bin_array(active_bin_array_index)
+            .copied()
             .context("Active bin array not found")?;
 
         shift_active_bin_if_empty_gap(&mut lb_pair, &active_bin_array, swap_for_y)?;
@@ -540,7 +538,7 @@ pub fn quote_exact_out(
     }
 
     total_amount_in =
-        calculate_transfer_fee_included_amount(in_mint_account, total_amount_in, epoch)?.amount;
+        epoch_transfer_fee_included_amount(in_mint_fee, total_amount_in)?.amount;
 
     Ok(SwapExactOutQuote {
         amount_in: total_amount_in,
@@ -555,15 +553,14 @@ pub fn quote_exact_in(
     lb_pair: &LbPair,
     amount_in: u64,
     swap_for_y: bool,
-    bin_arrays: &HashMap<i32, BinArray>,
+    bin_arrays: &impl BinArraySource,
     bitmap_extension: Option<&BinArrayBitmapExtension>,
     clock: &Clock,
-    mint_x_account: &Account,
-    mint_y_account: &Account,
+    mint_x_fee: Option<TransferFee>,
+    mint_y_fee: Option<TransferFee>,
 ) -> Result<SwapExactInQuote> {
     let current_timestamp = clock.unix_timestamp as u64;
     let current_slot = clock.slot;
-    let epoch = clock.epoch;
 
     validate_swap_activation(lb_pair, current_timestamp, current_slot)?;
 
@@ -577,14 +574,14 @@ pub fn quote_exact_in(
     let mut total_fee: u64 = 0;
     let mut total_protocol_fee: u64 = 0;
 
-    let (in_mint_account, out_mint_account) = if swap_for_y {
-        (mint_x_account, mint_y_account)
+    let (in_mint_fee, out_mint_fee) = if swap_for_y {
+        (mint_x_fee, mint_y_fee)
     } else {
-        (mint_y_account, mint_x_account)
+        (mint_y_fee, mint_x_fee)
     };
 
     let transfer_fee_excluded_amount_in =
-        calculate_transfer_fee_excluded_amount(in_mint_account, amount_in, epoch)?.amount;
+        epoch_transfer_fee_excluded_amount(in_mint_fee, amount_in)?.amount;
 
     let mut amount_left = transfer_fee_excluded_amount_in;
 
@@ -604,7 +601,7 @@ pub fn quote_exact_in(
             .context("Pool out of liquidity")?;
 
         let active_bin_array = bin_arrays
-            .get(&active_bin_array_index)
+            .bin_array(active_bin_array_index)
             .context("Active bin array not found")?;
 
         shift_active_bin_if_empty_gap(&mut lb_pair, active_bin_array, swap_for_y)?;
@@ -652,7 +649,7 @@ pub fn quote_exact_in(
     }
 
     let transfer_fee_excluded_amount_out =
-        calculate_transfer_fee_excluded_amount(out_mint_account, total_amount_out, epoch)?.amount;
+        epoch_transfer_fee_excluded_amount(out_mint_fee, total_amount_out)?.amount;
 
     Ok(SwapExactInQuote {
         amount_out: transfer_fee_excluded_amount_out,
@@ -829,15 +826,14 @@ pub fn quote_exact_in_with_post_state(
     lb_pair: &LbPair,
     amount_in: u64,
     swap_for_y: bool,
-    bin_arrays: &HashMap<i32, BinArray>,
+    bin_arrays: &impl BinArraySource,
     bitmap_extension: Option<&BinArrayBitmapExtension>,
     clock: &Clock,
-    mint_x_account: &Account,
-    mint_y_account: &Account,
+    mint_x_fee: Option<TransferFee>,
+    mint_y_fee: Option<TransferFee>,
 ) -> Result<SwapExactInQuoteWithPostState> {
     let current_timestamp = clock.unix_timestamp as u64;
     let current_slot = clock.slot;
-    let epoch = clock.epoch;
 
     validate_swap_activation(lb_pair, current_timestamp, current_slot)?;
 
@@ -855,14 +851,14 @@ pub fn quote_exact_in_with_post_state(
     let mut total_fee: u64 = 0;
     let mut total_protocol_fee: u64 = 0;
 
-    let (in_mint_account, out_mint_account) = if swap_for_y {
-        (mint_x_account, mint_y_account)
+    let (in_mint_fee, out_mint_fee) = if swap_for_y {
+        (mint_x_fee, mint_y_fee)
     } else {
-        (mint_y_account, mint_x_account)
+        (mint_y_fee, mint_x_fee)
     };
 
     let transfer_fee_excluded_amount_in =
-        calculate_transfer_fee_excluded_amount(in_mint_account, amount_in, epoch)?.amount;
+        epoch_transfer_fee_excluded_amount(in_mint_fee, amount_in)?.amount;
 
     let mut amount_left = transfer_fee_excluded_amount_in;
 
@@ -883,8 +879,8 @@ pub fn quote_exact_in_with_post_state(
             .context("Pool out of liquidity")?;
 
         let mut active_bin_array = bin_arrays
-            .get(&active_bin_array_index)
-            .cloned()
+            .bin_array(active_bin_array_index)
+            .copied()
             .context("Active bin array not found")?;
 
         shift_active_bin_if_empty_gap(&mut lb_pair, &active_bin_array, swap_for_y)?;
@@ -995,7 +991,7 @@ pub fn quote_exact_in_with_post_state(
     lb_pair.last_updated_at = current_timestamp as i64;
 
     let transfer_fee_excluded_amount_out =
-        calculate_transfer_fee_excluded_amount(out_mint_account, total_amount_out, epoch)?.amount;
+        epoch_transfer_fee_excluded_amount(out_mint_fee, total_amount_out)?.amount;
 
     Ok(SwapExactInQuoteWithPostState {
         quote: SwapExactInQuote {
@@ -1043,15 +1039,14 @@ pub fn quote_exact_out_with_post_state(
     lb_pair: &LbPair,
     mut amount_out: u64,
     swap_for_y: bool,
-    bin_arrays: &HashMap<i32, BinArray>,
+    bin_arrays: &impl BinArraySource,
     bitmap_extension: Option<&BinArrayBitmapExtension>,
     clock: &Clock,
-    mint_x_account: &Account,
-    mint_y_account: &Account,
+    mint_x_fee: Option<TransferFee>,
+    mint_y_fee: Option<TransferFee>,
 ) -> Result<SwapExactOutQuoteWithPostState> {
     let current_timestamp = clock.unix_timestamp as u64;
     let current_slot = clock.slot;
-    let epoch = clock.epoch;
 
     validate_swap_activation(lb_pair, current_timestamp, current_slot)?;
 
@@ -1069,14 +1064,14 @@ pub fn quote_exact_out_with_post_state(
     let mut total_fee: u64 = 0;
     let mut total_protocol_fee: u64 = 0;
 
-    let (in_mint_account, out_mint_account) = if swap_for_y {
-        (mint_x_account, mint_y_account)
+    let (in_mint_fee, out_mint_fee) = if swap_for_y {
+        (mint_x_fee, mint_y_fee)
     } else {
-        (mint_y_account, mint_x_account)
+        (mint_y_fee, mint_x_fee)
     };
 
     amount_out =
-        calculate_transfer_fee_included_amount(out_mint_account, amount_out, epoch)?.amount;
+        epoch_transfer_fee_included_amount(out_mint_fee, amount_out)?.amount;
 
     let mut active_bin_array_idx: Vec<i32> = Vec::with_capacity(1);
     let mut touched_bin_arrays: Vec<(i32, BinArray)> = Vec::new();
@@ -1095,8 +1090,8 @@ pub fn quote_exact_out_with_post_state(
             .context("Pool out of liquidity")?;
 
         let mut active_bin_array = bin_arrays
-            .get(&active_bin_array_index)
-            .cloned()
+            .bin_array(active_bin_array_index)
+            .copied()
             .context("Active bin array not found")?;
 
         shift_active_bin_if_empty_gap(&mut lb_pair, &active_bin_array, swap_for_y)?;
@@ -1185,7 +1180,7 @@ pub fn quote_exact_out_with_post_state(
     lb_pair.last_updated_at = current_timestamp as i64;
 
     total_amount_in =
-        calculate_transfer_fee_included_amount(in_mint_account, total_amount_in, epoch)?.amount;
+        epoch_transfer_fee_included_amount(in_mint_fee, total_amount_in)?.amount;
 
     Ok(SwapExactOutQuoteWithPostState {
         quote: SwapExactOutQuote {
@@ -1288,6 +1283,8 @@ pub fn get_bin_array_pubkeys_for_swap(
 mod tests {
     use super::*;
     use anchor_client::solana_client::rpc_response::RpcKeyedAccount;
+    use solana_sdk::account::Account;
+    use std::collections::HashMap;
     use anchor_client::solana_sdk::clock::Clock;
     use anchor_client::{
         solana_client::nonblocking::rpc_client::RpcClient, solana_sdk::pubkey::Pubkey, Cluster,
@@ -1368,8 +1365,8 @@ mod tests {
             &bin_arrays,
             None,
             &clock,
-            &mint_x_account,
-            &mint_y_account,
+            get_epoch_transfer_fee(&mint_x_account, clock.epoch).unwrap(),
+            get_epoch_transfer_fee(&mint_y_account, clock.epoch).unwrap(),
         )
         .unwrap();
 
@@ -1388,8 +1385,8 @@ mod tests {
             &bin_arrays,
             None,
             &clock,
-            &mint_x_account,
-            &mint_y_account,
+            get_epoch_transfer_fee(&mint_x_account, clock.epoch).unwrap(),
+            get_epoch_transfer_fee(&mint_y_account, clock.epoch).unwrap(),
         )
         .unwrap();
 
@@ -1409,8 +1406,8 @@ mod tests {
             &bin_arrays,
             None,
             &clock,
-            &mint_x_account,
-            &mint_y_account,
+            get_epoch_transfer_fee(&mint_x_account, clock.epoch).unwrap(),
+            get_epoch_transfer_fee(&mint_y_account, clock.epoch).unwrap(),
         )
         .unwrap();
 
@@ -1429,8 +1426,8 @@ mod tests {
             &bin_arrays,
             None,
             &clock,
-            &mint_x_account,
-            &mint_y_account,
+            get_epoch_transfer_fee(&mint_x_account, clock.epoch).unwrap(),
+            get_epoch_transfer_fee(&mint_y_account, clock.epoch).unwrap(),
         )
         .unwrap();
 
@@ -1501,8 +1498,8 @@ mod tests {
             &bin_arrays,
             None,
             &clock,
-            &mint_x_account,
-            &mint_y_account,
+            get_epoch_transfer_fee(&mint_x_account, clock.epoch).unwrap(),
+            get_epoch_transfer_fee(&mint_y_account, clock.epoch).unwrap(),
         )
         .unwrap();
 
@@ -1522,8 +1519,8 @@ mod tests {
             &bin_arrays,
             None,
             &clock,
-            &mint_x_account,
-            &mint_y_account,
+            get_epoch_transfer_fee(&mint_x_account, clock.epoch).unwrap(),
+            get_epoch_transfer_fee(&mint_y_account, clock.epoch).unwrap(),
         )
         .unwrap();
 
@@ -1631,8 +1628,8 @@ mod tests {
             &bin_arrays,
             None,
             &clock,
-            &mint_x_account,
-            &mint_y_account,
+            get_epoch_transfer_fee(&mint_x_account, clock.epoch).unwrap(),
+            get_epoch_transfer_fee(&mint_y_account, clock.epoch).unwrap(),
         );
 
         assert!(quote_result.is_err());
@@ -1649,8 +1646,8 @@ mod tests {
             &bin_arrays,
             None,
             &clock,
-            &mint_x_account,
-            &mint_y_account,
+            get_epoch_transfer_fee(&mint_x_account, clock.epoch).unwrap(),
+            get_epoch_transfer_fee(&mint_y_account, clock.epoch).unwrap(),
         );
         assert!(quote_result.is_err());
         let err = quote_result.unwrap_err();
@@ -1666,8 +1663,8 @@ mod tests {
             &bin_arrays,
             None,
             &clock,
-            &mint_x_account,
-            &mint_y_account,
+            get_epoch_transfer_fee(&mint_x_account, clock.epoch).unwrap(),
+            get_epoch_transfer_fee(&mint_y_account, clock.epoch).unwrap(),
         );
 
         assert!(quote_result.is_err());
@@ -1684,8 +1681,8 @@ mod tests {
             &bin_arrays,
             None,
             &clock,
-            &mint_x_account,
-            &mint_y_account,
+            get_epoch_transfer_fee(&mint_x_account, clock.epoch).unwrap(),
+            get_epoch_transfer_fee(&mint_y_account, clock.epoch).unwrap(),
         );
 
         assert!(quote_result.is_err());

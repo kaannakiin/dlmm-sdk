@@ -49,5 +49,8 @@ pub mod rpc_client_extension;
 pub mod account_filters;
 pub use account_filters::*;
 
+pub mod bin_array_source;
+pub use bin_array_source::*;
+
 pub mod token_2022;
 pub use token_2022::*;

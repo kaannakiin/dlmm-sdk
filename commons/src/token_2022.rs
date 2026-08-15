@@ -3,6 +3,7 @@ use anchor_client::solana_client::nonblocking::rpc_client::RpcClient;
 use anchor_client::solana_client::rpc_client::RpcClient as BlockingRpcClient;
 use anchor_spl::token_2022::spl_token_2022::extension;
 use anchor_spl::token_2022::spl_token_2022::extension::transfer_fee::*;
+pub use anchor_spl::token_2022::spl_token_2022::extension::transfer_fee::TransferFee;
 use anchor_spl::{token::spl_token, token_2022::spl_token_2022::extension::*};
 use solana_sdk::account::Account;
 use solana_sdk::{instruction::AccountMeta, pubkey::Pubkey};
@@ -151,7 +152,17 @@ pub fn calculate_transfer_fee_excluded_amount(
     transfer_fee_included_amount: u64,
     epoch: u64,
 ) -> Result<TransferFeeExcludedAmount> {
-    if let Some(epoch_transfer_fee) = get_epoch_transfer_fee(mint_account, epoch)? {
+    epoch_transfer_fee_excluded_amount(
+        get_epoch_transfer_fee(mint_account, epoch)?,
+        transfer_fee_included_amount,
+    )
+}
+
+pub fn epoch_transfer_fee_excluded_amount(
+    epoch_transfer_fee: Option<TransferFee>,
+    transfer_fee_included_amount: u64,
+) -> Result<TransferFeeExcludedAmount> {
+    if let Some(epoch_transfer_fee) = epoch_transfer_fee {
         let transfer_fee = epoch_transfer_fee
             .calculate_fee(transfer_fee_included_amount)
             .context("MathOverflow")?;
@@ -189,7 +200,24 @@ pub fn calculate_transfer_fee_included_amount(
         });
     }
 
-    if let Some(epoch_transfer_fee) = get_epoch_transfer_fee(mint_account, epoch)? {
+    epoch_transfer_fee_included_amount(
+        get_epoch_transfer_fee(mint_account, epoch)?,
+        transfer_fee_excluded_amount,
+    )
+}
+
+pub fn epoch_transfer_fee_included_amount(
+    epoch_transfer_fee: Option<TransferFee>,
+    transfer_fee_excluded_amount: u64,
+) -> Result<TransferFeeIncludedAmount> {
+    if transfer_fee_excluded_amount == 0 {
+        return Ok(TransferFeeIncludedAmount {
+            amount: 0,
+            transfer_fee: 0,
+        });
+    }
+
+    if let Some(epoch_transfer_fee) = epoch_transfer_fee {
         let transfer_fee: u64 =
             if u16::from(epoch_transfer_fee.transfer_fee_basis_points) == MAX_FEE_BASIS_POINTS {
                 u64::from(epoch_transfer_fee.maximum_fee)

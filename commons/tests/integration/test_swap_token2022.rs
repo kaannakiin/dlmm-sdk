@@ -141,8 +141,8 @@ async fn test_swap_exact_out() {
             &bin_arrays,
             None,
             &clock,
-            &mint_x_account,
-            &mint_y_account,
+            commons::get_epoch_transfer_fee(&mint_x_account, clock.epoch).unwrap(),
+            commons::get_epoch_transfer_fee(&mint_y_account, clock.epoch).unwrap(),
         )
         .unwrap();
 
@@ -264,8 +264,8 @@ async fn test_swap() {
             &bin_arrays,
             None,
             &clock,
-            &mint_x_account,
-            &mint_y_account,
+            commons::get_epoch_transfer_fee(&mint_x_account, clock.epoch).unwrap(),
+            commons::get_epoch_transfer_fee(&mint_y_account, clock.epoch).unwrap(),
         )
         .unwrap();
 

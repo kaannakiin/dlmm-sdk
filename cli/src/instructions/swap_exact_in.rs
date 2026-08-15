@@ -96,8 +96,8 @@ pub async fn execute_swap<C: Deref<Target = impl Signer> + Clone>(
         &bin_arrays,
         bitmap_extension.as_ref(),
         &clock,
-        &mint_x_account,
-        &mint_y_account,
+        commons::get_epoch_transfer_fee(&mint_x_account, clock.epoch)?,
+        commons::get_epoch_transfer_fee(&mint_y_account, clock.epoch)?,
     )?;
 
     let (event_authority, _bump) = derive_event_authority_pda();

@@ -98,8 +98,8 @@ pub async fn execute_swap_with_price_impact<C: Deref<Target = impl Signer> + Clo
         &bin_arrays,
         bitmap_extension.as_ref(),
         &clock,
-        &mint_x_account,
-        &mint_y_account,
+        commons::get_epoch_transfer_fee(&mint_x_account, clock.epoch)?,
+        commons::get_epoch_transfer_fee(&mint_y_account, clock.epoch)?,
     )?;
 
     println!("{:#?}", quote);
