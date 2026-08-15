@@ -127,10 +127,17 @@ pub fn get_epoch_transfer_fee(mint_account: &Account, epoch: u64) -> Result<Opti
         return Ok(None);
     }
 
-    let token_mint_data = mint_account.data.as_ref();
-    let token_mint_unpacked = StateWithExtensions::<
-        anchor_spl::token_2022::spl_token_2022::state::Mint,
-    >::unpack(token_mint_data)?;
+    mint_bytes_epoch_transfer_fee(mint_account.data.as_ref(), epoch)
+}
+
+pub fn mint_bytes_epoch_transfer_fee(
+    mint_data: &[u8],
+    epoch: u64,
+) -> Result<Option<TransferFee>> {
+    let token_mint_unpacked =
+        StateWithExtensions::<anchor_spl::token_2022::spl_token_2022::state::Mint>::unpack(
+            mint_data,
+        )?;
 
     if let std::result::Result::Ok(transfer_fee_config) =
         token_mint_unpacked.get_extension::<extension::transfer_fee::TransferFeeConfig>()
