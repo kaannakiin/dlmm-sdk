@@ -2,6 +2,8 @@ use crate::*;
 use anchor_client::solana_sdk::pubkey::Pubkey;
 use core::result::Result::Ok;
 use solana_sdk::clock::Clock;
+#[cfg(test)]
+use std::collections::HashMap;
 
 #[derive(Debug)]
 pub struct SwapExactInQuote {
@@ -1284,7 +1286,6 @@ mod tests {
     use super::*;
     use anchor_client::solana_client::rpc_response::RpcKeyedAccount;
     use solana_sdk::account::Account;
-    use std::collections::HashMap;
     use anchor_client::solana_sdk::clock::Clock;
     use anchor_client::{
         solana_client::nonblocking::rpc_client::RpcClient, solana_sdk::pubkey::Pubkey, Cluster,
