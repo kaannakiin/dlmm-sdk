@@ -1,5 +1,6 @@
 mod helpers;
 mod test_swap;
+mod test_swap_gapped_bin_array_tail;
 mod test_swap_quote_with_limit_order;
 mod test_swap_token2022;
 
