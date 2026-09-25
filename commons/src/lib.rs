@@ -44,9 +44,12 @@ pub use math::*;
 pub mod typedefs;
 pub use typedefs::*;
 
+#[cfg(feature = "rpc")]
 pub mod rpc_client_extension;
 
+#[cfg(feature = "rpc")]
 pub mod account_filters;
+#[cfg(feature = "rpc")]
 pub use account_filters::*;
 
 pub mod bin_array_source;
